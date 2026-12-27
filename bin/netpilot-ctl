@@ -1,0 +1,597 @@
+#!/usr/bin/env php
+<?php
+declare(strict_types=1);
+
+if (PHP_SAPI !== 'cli') {
+    http_response_code(404);
+    exit;
+}
+
+ini_set('display_errors', 'stderr');
+error_reporting(E_ALL);
+set_time_limit(180);
+
+$configFile = getenv('NP_CONFIG_FILE') ?: '/etc/netpilot/panel.php';
+$libFile = getenv('NP_LIB_FILE') ?: '/usr/share/netpilot/lib/NetPilot.php';
+
+if (!is_file($configFile)) {
+    fwrite(STDERR, "NetPilot 尚未安装：找不到 {$configFile}\n");
+    exit(1);
+}
+if (!is_file($libFile)) {
+    fwrite(STDERR, "NetPilot 共享库缺失：{$libFile}\n");
+    exit(1);
+}
+
+/** @var array<string,mixed> $config */
+$config = require $configFile;
+require $libFile;
+date_default_timezone_set((string) ($config['timezone'] ?? 'Asia/Shanghai'));
+
+function ctl_out(array $payload, int $exitCode = 0): void
+{
+    $flags = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES;
+    echo json_encode($payload, $flags) . "\n";
+    exit($exitCode);
+}
+
+function ctl_require_root(): void
+{
+    $euid = null;
+    if (function_exists('posix_geteuid')) {
+        $euid = posix_geteuid();
+    } else {
+        // Fallback for minimal PHP builds without the posix extension.
+        $output = @shell_exec('id -u');
+        if (is_string($output) && preg_match('/^\d+$/', trim($output))) {
+            $euid = (int) trim($output);
+        }
+    }
+    if ($euid !== 0) {
+        ctl_out(['ok' => false, 'error' => '该操作需要 root 权限'], 1);
+    }
+}
+
+function ctl_cfg(string $key, $default = null)
+{
+    global $config;
+    return $config[$key] ?? $default;
+}
+
+function ctl_find_bin(string $name, array $candidates): ?string
+{
+    foreach ($candidates as $candidate) {
+        if (is_file($candidate) && is_executable($candidate)) {
+            return $candidate;
+        }
+    }
+    return null;
+}
+
+function ctl_systemctl(array $args, float $timeout = 20.0): array
+{
+    $bin = ctl_find_bin('systemctl', ['/usr/bin/systemctl', '/bin/systemctl', '/usr/sbin/systemctl'])
+        ?? (string) ctl_cfg('systemctl_bin', 'systemctl');
+    return np_run_command(array_merge([$bin], $args), $timeout);
+}
+
+function ctl_is_active(): bool
+{
+    $service = (string) ctl_cfg('xray_service', 'netpilot-xray');
+    $result = ctl_systemctl(['is-active', '--quiet', $service], 8.0);
+    return $result['code'] === 0;
+}
+
+function ctl_tail(string $text, int $maxLines = 12): string
+{
+    $lines = preg_split('/\R/', trim($text));
+    if (!is_array($lines)) {
+        return trim($text);
+    }
+    $lines = array_values(array_filter($lines, static fn($line) => trim((string) $line) !== ''));
+    return implode("\n", array_slice($lines, -$maxLines));
+}
+
+function ctl_service_logs(): string
+{
+    $service = (string) ctl_cfg('xray_service', 'netpilot-xray');
+    $journalctl = ctl_find_bin('journalctl', ['/usr/bin/journalctl', '/bin/journalctl']);
+    if ($journalctl === null) {
+        return '';
+    }
+    $result = np_run_command([$journalctl, '-u', $service, '-n', '25', '--no-pager', '-o', 'cat'], 5.0);
+    return ctl_tail($result['stdout'] . "\n" . $result['stderr']);
+}
+
+/**
+ * Generate an X25519 key pair with the Xray binary.
+ *
+ * Different Xray releases label the public key differently
+ * ("Public key", "Password", "Password (PublicKey)"), so parse the keys
+ * themselves instead of relying on labels.
+ *
+ * @return array{private:string,public:string}
+ */
+function ctl_xray_keypair(): array
+{
+    $bin = (string) ctl_cfg('xray_bin', '/usr/local/bin/netpilot-xray');
+    $result = np_run_command([$bin, 'x25519'], 10.0);
+    if ($result['code'] !== 0) {
+        throw new RuntimeException('xray x25519 执行失败：' . ctl_tail($result['stderr'] . "\n" . $result['stdout'], 4));
+    }
+    preg_match_all('/[A-Za-z0-9_-]{43}/', $result['stdout'], $matches);
+    $keys = array_values(array_unique($matches[0] ?? []));
+    if (count($keys) < 2) {
+        throw new RuntimeException('无法从 xray x25519 输出解析密钥：' . ctl_tail($result['stdout'], 4));
+    }
+    return ['private' => $keys[0], 'public' => $keys[1]];
+}
+
+function ctl_tcp_reachable(string $host, int $port, float $timeout = 0.5): bool
+{
+    $target = np_is_ipv6($host) ? 'tcp://[' . $host . ']:' . $port : 'tcp://' . $host . ':' . $port;
+    $errno = 0;
+    $errstr = '';
+    $socket = @stream_socket_client($target, $errno, $errstr, $timeout);
+    if (is_resource($socket)) {
+        fclose($socket);
+        return true;
+    }
+    return false;
+}
+
+function ctl_wait_healthy(array $state, float $timeout = 16.0): void
+{
+    $deadline = microtime(true) + $timeout;
+    $host = ($state['node']['listen'] ?? '0.0.0.0') === '::' ? '::1' : '127.0.0.1';
+    $port = (int) $state['node']['port'];
+    do {
+        if (ctl_is_active() && ctl_tcp_reachable($host, $port)) {
+            return;
+        }
+        usleep(250000);
+    } while (microtime(true) < $deadline);
+    $logs = ctl_service_logs();
+    throw new RuntimeException('Xray 未能正常监听端口 ' . $port . ($logs !== '' ? "\n" . $logs : ''));
+}
+
+function ctl_stage_xray_config(array $state): string
+{
+    $bin = (string) ctl_cfg('xray_bin', '/usr/local/bin/netpilot-xray');
+    $dir = dirname((string) ctl_cfg('xray_config', '/etc/netpilot/xray.json'));
+    if (!is_dir($dir)) {
+        throw new RuntimeException('配置目录不存在：' . $dir);
+    }
+    $tmp = tempnam($dir, 'xray-');
+    if ($tmp === false) {
+        throw new RuntimeException('无法创建临时配置文件');
+    }
+    $json = json_encode(np_build_xray_config($state), JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    if ($json === false || file_put_contents($tmp, $json . "\n") === false) {
+        @unlink($tmp);
+        throw new RuntimeException('无法写入临时 Xray 配置');
+    }
+    @chmod($tmp, 0600);
+    $test = np_run_command([$bin, 'run', '-test', '-c', $tmp], 20.0);
+    if ($test['code'] !== 0) {
+        @unlink($tmp);
+        $detail = ctl_tail($test['stdout'] . "\n" . $test['stderr'], 6);
+        throw new RuntimeException('Xray 配置自检失败：' . ($detail !== '' ? $detail : '未知错误'));
+    }
+    @chmod($tmp, 0640);
+    @chgrp($tmp, 'netpilot-xray');
+    return $tmp;
+}
+
+function ctl_activate_config(array $state): void
+{
+    $path = (string) ctl_cfg('xray_config', '/etc/netpilot/xray.json');
+    $service = (string) ctl_cfg('xray_service', 'netpilot-xray');
+    $backup = $path . '.bak';
+    $tmp = ctl_stage_xray_config($state);
+    $hadOld = is_file($path);
+    if ($hadOld) {
+        if (!@copy($path, $backup)) {
+            @unlink($tmp);
+            throw new RuntimeException('无法备份当前 Xray 配置');
+        }
+        @chmod($backup, 0600);
+    }
+    if (!@rename($tmp, $path)) {
+        @unlink($tmp);
+        throw new RuntimeException('无法安装新的 Xray 配置');
+    }
+    @chmod($path, 0640);
+    @chgrp($path, 'netpilot-xray');
+
+    $restart = ctl_systemctl(['restart', $service], 25.0);
+    try {
+        if ($restart['code'] !== 0) {
+            throw new RuntimeException('systemctl restart 失败：' . ctl_tail($restart['stderr'] . "\n" . $restart['stdout'], 5));
+        }
+        ctl_wait_healthy($state);
+    } catch (Throwable $e) {
+        if ($hadOld && is_file($backup)) {
+            @copy($backup, $path);
+            @chmod($path, 0640);
+            @chgrp($path, 'netpilot-xray');
+            ctl_systemctl(['restart', $service], 20.0);
+            usleep(500000);
+        }
+        throw new RuntimeException('Xray 启动失败，已恢复上一份配置。' . $e->getMessage());
+    }
+    @unlink($backup);
+}
+
+/**
+ * Best-effort firewall opening for ufw / firewalld. Never fails the apply.
+ *
+ * @return string[] warnings
+ */
+function ctl_open_firewall(array $ports): array
+{
+    $ports = array_values(array_unique(array_map('intval', $ports)));
+    $warnings = [];
+    $ufw = ctl_find_bin('ufw', ['/usr/sbin/ufw', '/usr/bin/ufw', '/sbin/ufw']);
+    if ($ufw !== null) {
+        $status = np_run_command([$ufw, 'status'], 8.0);
+        if ($status['code'] === 0 && stripos($status['stdout'], 'Status: active') !== false) {
+            foreach ($ports as $port) {
+                $allow = np_run_command([$ufw, 'allow', $port . '/tcp'], 10.0);
+                if ($allow['code'] !== 0) {
+                    $warnings[] = 'ufw 放行 TCP ' . $port . ' 失败，请手动执行：ufw allow ' . $port . '/tcp';
+                }
+            }
+        }
+    }
+    $firewallCmd = ctl_find_bin('firewall-cmd', ['/usr/bin/firewall-cmd', '/usr/sbin/firewall-cmd', '/bin/firewall-cmd']);
+    if ($firewallCmd !== null) {
+        $state = np_run_command([$firewallCmd, '--state'], 8.0);
+        if ($state['code'] === 0 && trim($state['stdout']) === 'running') {
+            foreach ($ports as $port) {
+                $add = np_run_command([$firewallCmd, '--permanent', '--add-port=' . $port . '/tcp'], 10.0);
+                if ($add['code'] !== 0) {
+                    $warnings[] = 'firewalld 放行 TCP ' . $port . ' 失败，请手动执行：firewall-cmd --permanent --add-port=' . $port . '/tcp';
+                }
+            }
+            $reload = np_run_command([$firewallCmd, '--reload'], 12.0);
+            if ($reload['code'] !== 0) {
+                $warnings[] = 'firewalld 重载失败，请手动执行：firewall-cmd --reload';
+            }
+        }
+    }
+    return array_values(array_unique($warnings));
+}
+
+function ctl_apply(): void
+{
+    ctl_require_root();
+    try {
+        $state = np_with_lock((string) ctl_cfg('lock_file'), static function (): array {
+            return np_state_load((string) ctl_cfg('state_file'));
+        });
+        ctl_activate_config($state);
+        $warnings = ctl_open_firewall([(int) $state['node']['port'], (int) $state['node']['panel_port']]);
+        ctl_out([
+            'ok' => true,
+            'message' => '节点配置已生效',
+            'port' => (int) $state['node']['port'],
+            'warnings' => $warnings,
+        ]);
+    } catch (Throwable $e) {
+        ctl_out(['ok' => false, 'error' => $e->getMessage()], 1);
+    }
+}
+
+function ctl_restart(): void
+{
+    ctl_require_root();
+    try {
+        $state = np_with_lock((string) ctl_cfg('lock_file'), static function (): array {
+            return np_state_load((string) ctl_cfg('state_file'));
+        });
+        $service = (string) ctl_cfg('xray_service', 'netpilot-xray');
+        $restart = ctl_systemctl(['restart', $service], 25.0);
+        if ($restart['code'] !== 0) {
+            throw new RuntimeException('重启失败：' . ctl_tail($restart['stderr'] . "\n" . $restart['stdout'], 5));
+        }
+        ctl_wait_healthy($state);
+        ctl_out(['ok' => true, 'message' => '节点已重启']);
+    } catch (Throwable $e) {
+        ctl_out(['ok' => false, 'error' => $e->getMessage()], 1);
+    }
+}
+
+function ctl_init(): void
+{
+    ctl_require_root();
+    $statePath = (string) ctl_cfg('state_file');
+    if (is_file($statePath)) {
+        ctl_out(['ok' => true, 'existing' => true, 'message' => '已存在节点状态，保留现有配置']);
+    }
+    $password = getenv('NP_ADMIN_PASSWORD');
+    if (!is_string($password) || strlen($password) < 10) {
+        ctl_out(['ok' => false, 'error' => '初始化失败：管理员密码缺失或过短'], 1);
+    }
+    try {
+        $privateKey = getenv('NP_PRIVATE_KEY') ?: '';
+        $publicKey = getenv('NP_PUBLIC_KEY') ?: '';
+        if ($privateKey === '' || $publicKey === '') {
+            $keys = ctl_xray_keypair();
+            $privateKey = $keys['private'];
+            $publicKey = $keys['public'];
+        }
+        $options = [
+            'node_name' => getenv('NP_NODE_NAME') ?: 'NetPilot 节点',
+            'port' => (int) (getenv('NP_PORT') ?: 443),
+            'sni_host' => getenv('NP_SNI_HOST') ?: 'www.cloudflare.com',
+            'public_host' => getenv('NP_PUBLIC_HOST') ?: '',
+            'listen' => getenv('NP_LISTEN') ?: '0.0.0.0',
+            'private_key' => $privateKey,
+            'public_key' => $publicKey,
+            'api_port' => (int) (getenv('NP_API_PORT') ?: 10085),
+            'panel_port' => (int) (getenv('NP_PANEL_PORT') ?: 8443),
+            'admin_username' => getenv('NP_ADMIN_USERNAME') ?: 'admin',
+            'password_hash' => password_hash($password, PASSWORD_DEFAULT),
+            'must_change' => true,
+            'xray_version' => getenv('NP_XRAY_VERSION') ?: '',
+        ];
+        $state = np_default_state($options);
+        $error = null;
+        if (!np_validate_state($state, $error)) {
+            ctl_out(['ok' => false, 'error' => '初始化参数无效：' . (string) $error], 1);
+        }
+        $lockPath = (string) ctl_cfg('lock_file');
+        np_with_lock($lockPath, static function () use ($statePath, $state): void {
+            if (is_file($statePath)) {
+                throw new RuntimeException('状态文件已存在');
+            }
+            np_state_save($statePath, $state);
+        });
+        @chgrp($statePath, 'netpilot');
+        @chmod($statePath, 0660);
+        @chgrp($lockPath, 'netpilot');
+        @chmod($lockPath, 0660);
+        ctl_out(['ok' => true, 'existing' => false, 'message' => '节点状态已初始化']);
+    } catch (Throwable $e) {
+        ctl_out(['ok' => false, 'error' => $e->getMessage()], 1);
+    }
+}
+
+function ctl_free_local_port(): int
+{
+    $socket = @stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+    if (!is_resource($socket)) {
+        throw new RuntimeException('无法分配本地测试端口');
+    }
+    $name = stream_socket_get_name($socket, false);
+    fclose($socket);
+    $pos = strrpos((string) $name, ':');
+    if ($pos === false) {
+        throw new RuntimeException('无法解析本地测试端口');
+    }
+    return (int) substr((string) $name, $pos + 1);
+}
+
+function ctl_selftest(): void
+{
+    ctl_require_root();
+    $process = null;
+    $dir = null;
+    $result = ['ok' => false, 'error' => '自检未完成'];
+    try {
+        $state = np_with_lock((string) ctl_cfg('lock_file'), static function (): array {
+            return np_state_load((string) ctl_cfg('state_file'));
+        });
+        $client = null;
+        foreach ($state['clients'] as $candidate) {
+            if (np_client_state($candidate) === 'active') {
+                $client = $candidate;
+                break;
+            }
+        }
+        if ($client === null) {
+            throw new RuntimeException('没有启用中的客户端可用于自检');
+        }
+        $xray = (string) ctl_cfg('xray_bin', '/usr/local/bin/netpilot-xray');
+        $socksPort = ctl_free_local_port();
+        $serverAddress = ($state['node']['listen'] ?? '0.0.0.0') === '::' ? '::1' : '127.0.0.1';
+        $clientConfig = np_build_client_config($state, $client, $socksPort, $serverAddress);
+        $dir = sys_get_temp_dir() . '/netpilot-selftest-' . bin2hex(random_bytes(5));
+        if (!@mkdir($dir, 0700, true)) {
+            throw new RuntimeException('无法创建自检临时目录');
+        }
+        $configPath = $dir . '/client.json';
+        $logPath = $dir . '/xray-client.log';
+        file_put_contents($configPath, json_encode($clientConfig, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
+        $descriptors = [
+            0 => ['pipe', 'r'],
+            1 => ['file', $logPath, 'a'],
+            2 => ['file', $logPath, 'a'],
+        ];
+        $process = @proc_open([$xray, 'run', '-c', $configPath], $descriptors, $pipes);
+        if (!is_resource($process)) {
+            throw new RuntimeException('无法启动本地自检客户端');
+        }
+        if (isset($pipes[0]) && is_resource($pipes[0])) {
+            @fclose($pipes[0]);
+        }
+        $deadline = microtime(true) + 6.0;
+        $ready = false;
+        do {
+            if (ctl_tcp_reachable('127.0.0.1', $socksPort, 0.3)) {
+                $ready = true;
+                break;
+            }
+            $status = proc_get_status($process);
+            if (!$status['running']) {
+                break;
+            }
+            usleep(150000);
+        } while (microtime(true) < $deadline);
+        if (!$ready) {
+            throw new RuntimeException('本地自检客户端未能启动：' . ctl_tail((string) @file_get_contents($logPath), 5));
+        }
+        $curl = (string) ctl_cfg('curl_bin', 'curl');
+        $endpoints = [
+            ['https://www.cloudflare.com/cdn-cgi/trace', '/^ip=(.+)$/m'],
+            ['https://api.ipify.org', '/^(.+)$/m'],
+            ['http://api.ipify.org', '/^(.+)$/m'],
+            ['http://ifconfig.me/ip', '/^([0-9a-fA-F:.]+)$/m'],
+        ];
+        $exitIp = null;
+        $lastError = '';
+        foreach ($endpoints as [$url, $pattern]) {
+            $probe = np_run_command(
+                [$curl, '-fsS', '--max-time', '14', '--socks5-hostname', '127.0.0.1:' . $socksPort, $url],
+                18.0
+            );
+            if ($probe['code'] === 0 && preg_match($pattern, trim($probe['stdout']), $match)) {
+                $candidate = trim($match[1]);
+                if ($candidate !== '' && strlen($candidate) <= 64) {
+                    $exitIp = $candidate;
+                    break;
+                }
+            }
+            $lastError = ctl_tail($probe['stderr'] . "\n" . $probe['stdout'], 3);
+        }
+        if ($exitIp === null) {
+            throw new RuntimeException('本地客户端已启动，但经节点访问外网失败：' . ($lastError !== '' ? $lastError : '无返回'));
+        }
+        $result = ['ok' => true, 'exit_ip' => $exitIp, 'message' => '自检通过：已通过节点访问外网'];
+    } catch (Throwable $e) {
+        $result = ['ok' => false, 'error' => $e->getMessage()];
+    } finally {
+        if (is_resource($process)) {
+            proc_terminate($process, 15);
+            usleep(200000);
+            $status = proc_get_status($process);
+            if ($status['running']) {
+                proc_terminate($process, 9);
+            }
+            @proc_close($process);
+        }
+        if (is_string($dir) && is_dir($dir)) {
+            foreach ((array) glob($dir . '/*') as $file) {
+                @unlink((string) $file);
+            }
+            @rmdir($dir);
+        }
+    }
+    // Leave try/finally before exiting so cleanup always runs, including on success.
+    ctl_out($result, !empty($result['ok']) ? 0 : 1);
+}
+
+function ctl_info(bool $asJson = false): void
+{
+    ctl_require_root();
+    try {
+        $state = np_state_load((string) ctl_cfg('state_file'));
+        $node = $state['node'];
+        $host = np_host_for_url($node['public_host']);
+        $info = [
+            'node_name' => $node['name'],
+            'public_host' => $node['public_host'],
+            'port' => $node['port'],
+            'sni_host' => $node['sni_host'],
+            'panel_url' => 'https://' . $host . ':' . $node['panel_port'] . '/',
+            'admin_username' => $state['admin']['username'],
+            'must_change' => (bool) $state['admin']['must_change'],
+            'link' => '',
+            'client_count' => count($state['clients']),
+            'active_client_count' => count(np_active_client_ids($state)),
+        ];
+        foreach ($state['clients'] as $client) {
+            if (np_client_state($client) === 'active') {
+                $info['link'] = np_build_link($state, $client);
+                break;
+            }
+        }
+        if ($asJson) {
+            ctl_out(['ok' => true, 'info' => $info]);
+        }
+        echo "节点名称: {$info['node_name']}\n";
+        echo "节点地址: {$host}:{$info['port']}\n";
+        echo "伪装域名: {$info['sni_host']}\n";
+        echo "面板地址: {$info['panel_url']}\n";
+        echo "管理员账号: {$info['admin_username']}\n";
+        echo "客户端数量: {$info['client_count']}（可用 {$info['active_client_count']}）\n";
+        if ($info['link'] !== '') {
+            echo "节点链接: {$info['link']}\n";
+        } else {
+            echo "节点链接: （暂无可用客户端，请登录面板添加或启用）\n";
+        }
+        exit(0);
+    } catch (Throwable $e) {
+        ctl_out(['ok' => false, 'error' => $e->getMessage()], 1);
+    }
+}
+
+function ctl_reset_password(): void
+{
+    ctl_require_root();
+    try {
+        $password = np_generate_password(20);
+        np_with_lock((string) ctl_cfg('lock_file'), static function () use ($password): void {
+            $statePath = (string) ctl_cfg('state_file');
+            $state = np_state_load($statePath);
+            $state['admin']['password_hash'] = password_hash($password, PASSWORD_DEFAULT);
+            $state['admin']['must_change'] = true;
+            np_state_save($statePath, $state);
+        });
+        @unlink(dirname((string) ctl_cfg('state_file')) . '/login_attempts.json');
+        echo "管理员密码已重置。\n";
+        echo "新密码: {$password}\n";
+        echo "下次登录后会要求立即修改密码。\n";
+        exit(0);
+    } catch (Throwable $e) {
+        fwrite(STDERR, '重置失败：' . $e->getMessage() . "\n");
+        exit(1);
+    }
+}
+
+function ctl_help(): void
+{
+    echo "NetPilot 节点控制助手\n\n";
+    echo "用法（需要 root）：\n";
+    echo "  netpilot-ctl apply           校验并应用节点配置，然后重启 Xray\n";
+    echo "  netpilot-ctl restart         重启 Xray 并等待端口就绪\n";
+    echo "  netpilot-ctl selftest        用本地客户端经节点访问外网，验证出口\n";
+    echo "  netpilot-ctl info [--json]   显示节点信息与首个可用链接\n";
+    echo "  netpilot-ctl reset-password  重置管理员密码\n";
+    echo "  netpilot-ctl init            初始化状态（由安装脚本调用）\n";
+}
+
+$action = $argv[1] ?? '';
+try {
+    switch ($action) {
+        case 'init':
+            ctl_init();
+            break;
+        case 'apply':
+            ctl_apply();
+            break;
+        case 'restart':
+            ctl_restart();
+            break;
+        case 'selftest':
+            ctl_selftest();
+            break;
+        case 'info':
+            ctl_info(in_array('--json', $argv, true));
+            break;
+        case 'reset-password':
+            ctl_reset_password();
+            break;
+        case 'help':
+        case '--help':
+        case '-h':
+        case '':
+            ctl_help();
+            exit(0);
+        default:
+            ctl_out(['ok' => false, 'error' => '未知操作：' . $action], 2);
+    }
+} catch (Throwable $e) {
+    ctl_out(['ok' => false, 'error' => $e->getMessage()], 1);
+}

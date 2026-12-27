@@ -1,0 +1,5 @@
+# Keep shell/PHP scripts LF-only so shebangs and bash syntax stay valid on Linux.
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.zip binary
